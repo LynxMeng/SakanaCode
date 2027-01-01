@@ -12,7 +12,7 @@
 //! timeout.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufReader, Write};
+use std::io::{BufRead as _, BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -242,6 +242,15 @@ fn spawn_reader(
                 Ok(_) => {}
                 Err(e) => {
                     log::warn!("sidecar stdout: {e}");
+                    // Drain the rest of the rejected line without storing
+                    // it. Stopping here leaves the helper blocked writing
+                    // to a full stdout pipe; it then never reads stdin, so
+                    // a later large request blocks in send_line, before
+                    // its timeout starts. Draining resynchronizes the
+                    // stream so the next reader starts at a line boundary.
+                    // A line that never ends keeps this thread draining
+                    // (memory stays bounded) until the helper is stopped.
+                    drop(lines.skip_until(b'\n'));
                     break;
                 }
             }
@@ -527,6 +536,43 @@ mod tests {
         stop(&group, module, &spec);
         std::env::remove_var(ENV_SIDECAR_DIR);
         assert!(stops_running(pid), "the helper's child {pid} survived stop");
+    }
+
+    /// A reply over the limit must not leave a later call blocked: the
+    /// reader drains the rest of the overlong line, so the helper finishes
+    /// writing, reads the next request, and that call returns.
+    #[test]
+    #[cfg(unix)]
+    fn a_large_call_after_an_overlong_reply_returns() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::set_var(ENV_SIDECAR_DIR, "/bin");
+        // Reply with a 100 MiB line (over the 32 MiB limit), then serve
+        // like `cat`. The helper does not read stdin while writing.
+        let script = "read l; head -c 104857600 /dev/zero | tr '\\0' a; echo; exec cat";
+        let spec = SidecarSpec {
+            binary: "sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            default_timeout_ms: Some(3_000),
+        };
+        let module = "test-module/overlong";
+        let group = group();
+        call(&group, module, &spec, r#"{"id":1}"#, 0).unwrap_err();
+
+        // A request larger than the stdin pipe: without the drain this
+        // blocks in send_line for good, past any call timeout.
+        let (done, result) = mpsc::channel();
+        let (second_group, second_spec) = (Arc::clone(&group), spec.clone());
+        thread::spawn(move || {
+            let request = format!(r#"{{"id":2,"p":"{}"}}"#, "x".repeat(200 * 1024));
+            done.send(call(&second_group, module, &second_spec, &request, 0))
+        });
+        let returned = result.recv_timeout(Duration::from_secs(20));
+        stop(&group, module, &spec);
+        std::env::remove_var(ENV_SIDECAR_DIR);
+        assert!(
+            returned.is_ok(),
+            "still blocked after 20 s, with a 3 s timeout"
+        );
     }
 
     #[test]
