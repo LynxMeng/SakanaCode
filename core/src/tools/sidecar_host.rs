@@ -12,7 +12,7 @@
 //! timeout.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead as _, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
@@ -242,15 +242,6 @@ fn spawn_reader(
                 Ok(_) => {}
                 Err(e) => {
                     log::warn!("sidecar stdout: {e}");
-                    // Drain the rest of the rejected line without storing
-                    // it. Stopping here leaves the helper blocked writing
-                    // to a full stdout pipe; it then never reads stdin, so
-                    // a later large request blocks in send_line, before
-                    // its timeout starts. Draining resynchronizes the
-                    // stream so the next reader starts at a line boundary.
-                    // A line that never ends keeps this thread draining
-                    // (memory stays bounded) until the helper is stopped.
-                    drop(lines.skip_until(b'\n'));
                     break;
                 }
             }
@@ -536,6 +527,33 @@ mod tests {
         stop(&group, module, &spec);
         std::env::remove_var(ENV_SIDECAR_DIR);
         assert!(stops_running(pid), "the helper's child {pid} survived stop");
+    }
+
+    /// A complete line that cannot be used fails its own call at once, and
+    /// the next call still gets its reply.
+    #[test]
+    #[cfg(unix)]
+    fn an_unusable_reply_costs_only_its_own_call() {
+        let _env = TEST_ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        std::env::set_var(ENV_SIDECAR_DIR, "/bin");
+        let not_utf8 = "printf '\\377\\n'";
+        let one_byte_over = "head -c 33554432 /dev/zero | tr '\\0' a; echo";
+        for reply in [not_utf8, one_byte_over] {
+            let spec = SidecarSpec {
+                binary: "sh".to_owned(),
+                args: vec!["-c".to_owned(), format!("read l; {reply}; exec cat")],
+                default_timeout_ms: Some(3_000),
+            };
+            let module = "test-module/unusable";
+            let group = group();
+            let first = call(&group, module, &spec, r#"{"id":1}"#, 0).unwrap_err();
+            thread::sleep(Duration::from_millis(200));
+            let second = call(&group, module, &spec, r#"{"id":2}"#, 0);
+            stop(&group, module, &spec);
+            assert!(!first.contains("timed out"), "{reply}: {first}");
+            assert_eq!(second.as_deref(), Ok(r#"{"id":2}"#), "{reply}");
+        }
+        std::env::remove_var(ENV_SIDECAR_DIR);
     }
 
     /// A reply over the limit must not leave a later call blocked: the
